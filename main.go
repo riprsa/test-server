@@ -20,51 +20,74 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/quic-go/quic-go/http3"
+	"golang.org/x/crypto/acme/autocert"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 )
 
+type config struct {
+	TLSMode       string
+	Domain        string
+	Email         string
+	ACMECacheDir  string
+	ACMEHTTPAddr  string
+	HTTP09Addr    string
+	HTTPAddr      string
+	HTTPSAddr     string
+	HTTP3Addr     string
+	CertFile      string
+	KeyFile       string
+}
+
 func main() {
 	cfg := loadConfig()
-	if err := os.MkdirAll(filepath.Dir(cfg.CertFile), 0o755); err != nil {
-		log.Fatal(err)
-	}
-	if err := ensureCert(cfg.CertFile, cfg.KeyFile); err != nil {
-		log.Fatal(err)
-	}
-
 	handler := routes()
 
 	go startHTTP09(cfg.HTTP09Addr)
 	go startHTTP(cfg.HTTPAddr, handler)
-	go startHTTPS(cfg.HTTPSAddr, cfg.CertFile, cfg.KeyFile, handler)
-	go startHTTP3(cfg.HTTP3Addr, cfg.CertFile, cfg.KeyFile, handler)
+
+	switch cfg.TLSMode {
+	case "acme":
+		startTLSWithACME(cfg, handler)
+	default:
+		if err := os.MkdirAll(filepath.Dir(cfg.CertFile), 0o755); err != nil {
+			log.Fatal(err)
+		}
+		if err := ensureCert(cfg.CertFile, cfg.KeyFile); err != nil {
+			log.Fatal(err)
+		}
+		go startHTTPSWithFiles(cfg.HTTPSAddr, cfg.CertFile, cfg.KeyFile, handler)
+		go startHTTP3WithFiles(cfg.HTTP3Addr, cfg.CertFile, cfg.KeyFile, handler)
+	}
 
 	log.Printf("test-server running")
+	log.Printf("tls_mode: %s", cfg.TLSMode)
 	log.Printf("http09: %s", cfg.HTTP09Addr)
 	log.Printf("http/h1+h2c: %s", cfg.HTTPAddr)
-	log.Printf("https/h1+h2: %s", cfg.HTTPSAddr)
-	log.Printf("http3: %s", cfg.HTTP3Addr)
+	if cfg.TLSMode == "acme" {
+		log.Printf("https/h1+h2: %s (acme domain=%s)", cfg.HTTPSAddr, cfg.Domain)
+		log.Printf("http3: %s (acme domain=%s)", cfg.HTTP3Addr, cfg.Domain)
+		log.Printf("acme http challenge addr: %s", cfg.ACMEHTTPAddr)
+	} else {
+		log.Printf("https/h1+h2: %s", cfg.HTTPSAddr)
+		log.Printf("http3: %s", cfg.HTTP3Addr)
+	}
 	select {}
-}
-
-type config struct {
-	HTTP09Addr string
-	HTTPAddr   string
-	HTTPSAddr  string
-	HTTP3Addr  string
-	CertFile   string
-	KeyFile    string
 }
 
 func loadConfig() config {
 	return config{
-		HTTP09Addr: env("TS_HTTP09_ADDR", ":8081"),
-		HTTPAddr:   env("TS_HTTP_ADDR", ":8080"),
-		HTTPSAddr:  env("TS_HTTPS_ADDR", ":8443"),
-		HTTP3Addr:  env("TS_HTTP3_ADDR", ":8444"),
-		CertFile:   env("TS_CERT_FILE", "./certs/server-cert.pem"),
-		KeyFile:    env("TS_KEY_FILE", "./certs/server-key.pem"),
+		TLSMode:      strings.ToLower(env("TS_TLS_MODE", "self-signed")),
+		Domain:       env("TS_DOMAIN", ""),
+		Email:        env("TS_EMAIL", ""),
+		ACMECacheDir: env("TS_ACME_CACHE_DIR", "./certs/acme-cache"),
+		ACMEHTTPAddr: env("TS_ACME_HTTP_ADDR", ":80"),
+		HTTP09Addr:   env("TS_HTTP09_ADDR", ":8081"),
+		HTTPAddr:     env("TS_HTTP_ADDR", ":8080"),
+		HTTPSAddr:    env("TS_HTTPS_ADDR", ":8443"),
+		HTTP3Addr:    env("TS_HTTP3_ADDR", ":8444"),
+		CertFile:     env("TS_CERT_FILE", "./certs/server-cert.pem"),
+		KeyFile:      env("TS_KEY_FILE", "./certs/server-key.pem"),
 	}
 }
 
@@ -122,8 +145,7 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
-		resp := fmt.Sprintf("ws:%s", string(msg))
-		if err := c.WriteMessage(mt, []byte(resp)); err != nil {
+		if err := c.WriteMessage(mt, []byte("ws:"+string(msg))); err != nil {
 			return
 		}
 	}
@@ -134,16 +156,52 @@ func startHTTP(addr string, h http.Handler) {
 	log.Fatal(s.ListenAndServe())
 }
 
-func startHTTPS(addr, certFile, keyFile string, h http.Handler) {
+func startHTTPSWithFiles(addr, certFile, keyFile string, h http.Handler) {
 	s := &http.Server{Addr: addr, Handler: h}
 	log.Fatal(s.ListenAndServeTLS(certFile, keyFile))
 }
 
-func startHTTP3(addr, certFile, keyFile string, h http.Handler) {
+func startHTTP3WithFiles(addr, certFile, keyFile string, h http.Handler) {
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS13}
 	s := &http3.Server{Addr: addr, Handler: h, TLSConfig: tlsCfg}
 	log.Fatal(s.ListenAndServeTLS(certFile, keyFile))
 }
+
+func startTLSWithACME(cfg config, h http.Handler) {
+	if cfg.Domain == "" {
+		log.Fatal("TS_DOMAIN is required when TS_TLS_MODE=acme")
+	}
+	if err := os.MkdirAll(cfg.ACMECacheDir, 0o755); err != nil {
+		log.Fatal(err)
+	}
+
+	manager := &autocert.Manager{
+		Prompt:     autocert.AcceptTOS,
+		Cache:      autocert.DirCache(cfg.ACMECacheDir),
+		HostPolicy: autocert.HostWhitelist(cfg.Domain),
+		Email:      cfg.Email,
+	}
+
+	go func() {
+		challenge := manager.HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			target := "https://" + cfg.Domain + r.URL.RequestURI()
+			http.Redirect(w, r, target, http.StatusMovedPermanently)
+		}))
+		log.Fatal(http.ListenAndServe(cfg.ACMEHTTPAddr, challenge))
+	}()
+
+	tlsCfg := manager.TLSConfig()
+	tlsCfg.MinVersion = tls.VersionTLS12
+	tlsCfg.NextProtos = []string{"h2", "http/1.1", "h3", acmeALPNProto}
+
+	httpsSrv := &http.Server{Addr: cfg.HTTPSAddr, Handler: h, TLSConfig: tlsCfg}
+	go func() { log.Fatal(httpsSrv.ListenAndServeTLS("", "")) }()
+
+	h3Srv := &http3.Server{Addr: cfg.HTTP3Addr, Handler: h, TLSConfig: tlsCfg}
+	go func() { log.Fatal(h3Srv.ListenAndServe()) }()
+}
+
+const acmeALPNProto = "acme-tls/1"
 
 func startHTTP09(addr string) {
 	ln, err := net.Listen("tcp", addr)
@@ -167,8 +225,7 @@ func handleHTTP09(conn net.Conn) {
 	if err != nil || n == 0 {
 		return
 	}
-	line := strings.TrimSpace(string(buf[:n]))
-	if strings.HasPrefix(line, "GET ") {
+	if strings.HasPrefix(strings.TrimSpace(string(buf[:n])), "GET ") {
 		_, _ = conn.Write([]byte("<html><body>http/0.9-ish ok</body></html>\n"))
 	}
 }
@@ -182,9 +239,7 @@ func ensureCert(certFile, keyFile string) error {
 		}
 	}
 	var retErr error
-	certOnce.Do(func() {
-		retErr = genSelfSigned(certFile, keyFile)
-	})
+	certOnce.Do(func() { retErr = genSelfSigned(certFile, keyFile) })
 	return retErr
 }
 
@@ -199,13 +254,13 @@ func genSelfSigned(certFile, keyFile string) error {
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
-		Subject: pkix.Name{CommonName: "test-server.local"},
-		NotBefore: time.Now().Add(-time.Hour),
-		NotAfter:  time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:  x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:  []string{"localhost", "test-server.local"},
-		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+		Subject:      pkix.Name{CommonName: "test-server.local"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost", "test-server.local"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 	if err != nil {
@@ -224,9 +279,5 @@ func genSelfSigned(certFile, keyFile string) error {
 		return err
 	}
 	defer keyOut.Close()
-	if err := pem.Encode(keyOut, &pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(priv)}); err != nil {
-		return err
-	}
-	return nil
+	return pem.Encode(keyOut, &pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(priv)})
 }
-
